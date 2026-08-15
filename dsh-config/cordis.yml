@@ -1,0 +1,23 @@
+# dsh-config/cordis.yml — HCD 方向二：DSH 用內建 subagent-acp 呼叫 Hermes
+#
+# 讓 DSH 把 Hermes 當成 ACP subagent 呼叫（每次 run 起全新 process）。
+# 使用方式：把這個 group 掛進 DSH 的 agent 組合（preset / profile cordis.yml）。
+# 參考：packages/subagent/subagent-acp/README.md（@deepseek-ai/dsh-subagent-acp）
+#
+# 注意：
+# - command/args 指向本機 hermes CLI 的 ACP server（hermes acp，stdio JSON-RPC）。
+# - permission: reject — ACP 子程序的權限請求一律拒絕（避免無人值守卡住）。
+# - env 顯式注入 DEEPSEEK_API_KEY（subprocess scrub 會移除 ambient 憑證形變數，
+#   子程序需要的 key 要在 config.env 明確給）。
+
+- id: subagent-acp-hermes
+  name: '@deepseek-ai/dsh-subagent-acp'
+  config:
+    providerName: acp
+    command: /home/hsiachisheng/.local/bin/hermes
+    args:
+      - acp
+    cwd: /home/hsiachisheng
+    permission: reject
+    env:
+      DEEPSEEK_API_KEY: !!js process.env.DEEPSEEK_API_KEY
