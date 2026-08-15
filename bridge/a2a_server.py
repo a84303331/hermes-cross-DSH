@@ -146,11 +146,14 @@ def create_app(client: DshClient):
 
 
 def main() -> None:
+    import os
+
     import uvicorn
 
+    data_dir = os.environ.get("HCD_DATA_DIR", "/var/lib/hcd")
     client = DshClient(
-        session_root="/var/lib/hcd/sessions",
-        mapping_path="/var/lib/hcd",
+        session_root=os.path.join(data_dir, "sessions"),
+        mapping_path=data_dir,
         request_timeout_seconds=600,
     )
     app = create_app(client)

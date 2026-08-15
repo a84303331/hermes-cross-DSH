@@ -31,6 +31,8 @@
 
 ### 1.2 JSON-RPC 2.0 方法（POST /）
 
+**版本標記（實測踩坑）**：A2A v1.0 請求**必須**帶 header `A2A-Version: 1.0`，否則 server 端會把它當成 v0.3 而拒絕（`-32009 VERSION_NOT_SUPPORTED`）。curl 或程式呼叫都要加此 header。
+
 Bridge 需實作 A2A v1.0 canonical 方法（並保留 pre-1.0 path-style 別名）：
 
 | 方法 | 用途 |
