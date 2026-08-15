@@ -4,8 +4,13 @@ Owns the DeepSeek Harness SDK runtime subprocess and the contextId<->sessionId
 mapping that turns A2A conversation contexts into durable DSH sessions.
 
 A2A context  -> DSH session  (multi-turn: same context reuses the same session)
-DSH session  -> persisted under session_root (JSONL), so the mapping plus the
-session logs survive bridge restarts.
+session     -> persisted under session_root (JSONL) for audit
+
+DSH cannot resume a persisted session after a runtime restart (persisted-log
+vs live-session id-collision guard, verified: finish_reason=error). So the
+client keeps ONE runtime alive and tracks a persistent *generation*: every
+genuine runtime (re)start bumps the generation, drops stale mappings, and new
+contexts bind fresh session ids that cannot collide with dead sessions.
 
 The A2A server layer (Hermes-owned) calls prompt_context() per inbound
 SendMessage and wraps the returned PromptOutcome into an A2A task result.
@@ -34,23 +39,36 @@ class PromptOutcome:
 
 
 class ContextMap:
-    """contextId <-> sessionId mapping with atomic JSON persistence."""
+    """contextId <-> sessionId mapping + persistent generation counter.
+
+    The JSON file stores both the generation (meta key "_generation") and the
+    context bindings, so a restarted bridge continues the generation sequence
+    and never reuses a session id that a previous runtime persisted.
+    """
+
+    _GEN_KEY = "_generation"
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._lock = threading.Lock()
         self._data: dict[str, str] = {}
+        self.generation: int = 0
         self._load()
 
     def _load(self) -> None:
-        if self.path.exists():
-            self._data = json.loads(self.path.read_text(encoding="utf-8"))
+        if not self.path.exists():
+            return
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        self.generation = int(raw.get(self._GEN_KEY, 0))
+        self._data = {k: v for k, v in raw.items() if k != self._GEN_KEY}
 
     def save(self) -> None:
         with self._lock:
+            raw: dict[str, object] = dict(self._data)
+            raw[self._GEN_KEY] = self.generation
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(
-                json.dumps(self._data, ensure_ascii=False, indent=2) + "\n",
+                json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
             tmp.replace(self.path)
@@ -58,15 +76,17 @@ class ContextMap:
     def get(self, context_id: str) -> str | None:
         return self._data.get(context_id)
 
-    def clear(self) -> None:
-        with self._lock:
-            self._data.clear()
-        self.save()
-
     def bind(self, context_id: str, session_id: str) -> None:
         with self._lock:
             self._data[context_id] = session_id
         self.save()
+
+    def bump_generation(self) -> int:
+        with self._lock:
+            self.generation += 1
+            self._data.clear()
+        self.save()
+        return self.generation
 
     def all(self) -> dict[str, str]:
         with self._lock:
@@ -95,11 +115,6 @@ class DshClient:
         self.mapping = ContextMap(base / "context-map.json")
         self._harness: DeepSeekHarness | None = None
         self._lock = threading.Lock()
-        # Runtime generation. DSH cannot resume persisted sessions after a
-        # restart (persisted-log vs live-session id-collision guard), so each
-        # new runtime generation drops stale mappings and fresh contexts get
-        # fresh session ids instead of colliding with dead ones.
-        self._generation = 0
 
     # -- runtime lifecycle ---------------------------------------------------
 
@@ -111,8 +126,7 @@ class DshClient:
         with self._lock:
             if self._harness is not None:
                 return
-            self._generation += 1
-            self.mapping.clear()
+            generation = self.mapping.bump_generation()
             cfg = DeepSeekHarnessConfig(
                 provider=self.provider,
                 model=self.model,
@@ -133,10 +147,15 @@ class DshClient:
     # -- prompt plumbing ------------------------------------------------------
 
     def prompt_context(self, context_id: str, text: str) -> PromptOutcome:
-        """One user turn in an A2A context; maps/reuses the DSH session."""
+        """One user turn in an A2A context; maps/reuses the DSH session.
+
+        start() runs first so the generation is settled before a new binding
+        is minted; an already-running runtime makes it a no-op.
+        """
+        self.start()
         session_id = self.mapping.get(context_id)
         if session_id is None:
-            session_id = f"hcd-g{self._generation}-{context_id[:12]}"
+            session_id = f"hcd-g{self.mapping.generation}-{context_id[:12]}"
             self.mapping.bind(context_id, session_id)
         return self.prompt_session(session_id, text)
 
@@ -158,7 +177,7 @@ class DshClient:
         )
 
     def _restart(self) -> None:
-        """Drop a dead runtime so the next prompt starts a fresh one."""
+        """Drop a dead runtime so the next prompt starts a fresh generation."""
         try:
             self.close()
         except Exception:
@@ -169,3 +188,7 @@ class DshClient:
 
     def context_map(self) -> dict[str, str]:
         return self.mapping.all()
+
+    @property
+    def generation(self) -> int:
+        return self.mapping.generation
